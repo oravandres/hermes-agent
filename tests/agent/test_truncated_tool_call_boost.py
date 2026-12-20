@@ -134,19 +134,22 @@ def test_observed_usage_absent_or_small_keeps_legacy_floor_and_steps_smoothly(si
 
 
 @pytest.mark.parametrize("site", SITES)
-def test_observed_output_respects_known_model_output_ceiling(site):
+@pytest.mark.parametrize("api_mode,model", [
+    ("anthropic_messages", "claude-sonnet-4-5"),
+])
+def test_observed_output_respects_known_model_output_ceiling(site, api_mode, model):
     """Seeding from observed usage respects known model output ceilings (#79715),
     including stale/inconsistent usage above the model limit."""
     below = site(
-        _agent(None, None, api_mode="anthropic_messages", model="claude-sonnet-4-5"),
+        _agent(None, None, api_mode=api_mode, model=model),
         response=_truncated_response(output_tokens=40000),
     )
     at_limit = site(
-        _agent(None, None, api_mode="anthropic_messages", model="claude-sonnet-4-5"),
+        _agent(None, None, api_mode=api_mode, model=model),
         response=_truncated_response(output_tokens=64000),
     )
     above_limit = site(
-        _agent(None, None, api_mode="anthropic_messages", model="claude-sonnet-4-5"),
+        _agent(None, None, api_mode=api_mode, model=model),
         response=_truncated_response(output_tokens=90000),
     )
     assert below == [64000] * 4
@@ -193,3 +196,108 @@ def test_record_truncation_recovery_avoids_false_success_and_fails_open(caplog):
     assert sum("outcome=unresolved" in line for line in lines) == 2, lines
     assert all("https://" not in line for line in lines), lines
     assert all(r.levelno == logging.INFO for r in caplog.records if "Truncation outcome:" in r.getMessage())
+
+
+def test_terminal_abort_and_window_filled_report_scheduled_retries_and_prior_kind(caplog):
+    """Terminal aborts report scheduled retries (not total calls) and preserve prior retry kind:
+    first-call window_filled logs attempts=0; runaway/overflow/thinking aborts after a tool retry
+    log kind=tool and the prior scheduled retry count at WARNING."""
+    import logging
+    from agent.turn_retry_state import TurnRetryState
+    from agent.turn_truncation import record_truncation_retry, recover_from_truncation
+
+    def _abort_agent(**extra):
+        defaults = dict(
+            provider="custom", api_mode="chat_completions", model="fake-model",
+            log_prefix="", context_compressor=SimpleNamespace(context_length=4096),
+            _get_transport=lambda: SimpleNamespace(normalize_response=lambda r: r.choices[0].message),
+            _vprint=lambda *a, **k: None, _flush_status_buffer=lambda: None,
+            _cleanup_task_resources=lambda *a, **k: None,
+            _persist_session=lambda *a, **k: None,
+            _has_content_after_think_block=lambda s: bool(s and s.strip()),
+            _strip_think_blocks=lambda s: s,
+            _build_assistant_message=lambda msg, fr: {"role": "assistant", "content": msg.content},
+        )
+        defaults.update(extra)
+        return _agent(None, None, **defaults)
+
+    def _run_abort(agent, response, *, length_retries=0, tool_retries=0):
+        recover_from_truncation(
+            agent, response, "length", TurnRetryState(),
+            messages=[{"role": "user", "content": "hi"}], conversation_history=[],
+            api_kwargs={"max_tokens": 16384} if tool_retries else {}, api_call_count=1 + length_retries + tool_retries,
+            effective_task_id="t", current_turn_user_idx=0, length_continue_retries=length_retries,
+            truncated_response_parts=[], truncated_tool_call_retries=tool_retries,
+            retry_count=0, compression_attempts=0,
+        )
+
+    with caplog.at_level(logging.WARNING, logger="agent.conversation_loop"):
+        # 1. First-call window_filled: 0 scheduled retries ran.
+        a = _abort_agent()
+        win_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="partial", tool_calls=None), finish_reason="length")],
+            usage=SimpleNamespace(prompt_tokens=4000, completion_tokens=96),
+        )
+        _run_abort(a, win_resp)
+
+        # 2. Runaway repetition during a truncated tool-call retry -> kind=tool attempts=1.
+        b = _abort_agent()
+        record_truncation_retry(b, kind="tool", attempt=1, max_attempts=4, cap=None, observed=8192, base=8192, next_cap=16384)
+        _run_abort(b, SimpleNamespace(_runaway_repetition=True, usage=SimpleNamespace(completion_tokens=400)), tool_retries=1)
+
+        # 3. Context-overflow terminal stub during a truncated tool-call retry -> kind=tool attempts=1.
+        c = _abort_agent()
+        record_truncation_retry(c, kind="tool", attempt=1, max_attempts=4, cap=None, observed=8192, base=8192, next_cap=16384)
+        _run_abort(c, SimpleNamespace(_overflow_terminal=True, _partial_stream=True, usage=SimpleNamespace(completion_tokens=200)), tool_retries=1)
+
+        # 4. Thinking-exhausted abort after 2 tool retries -> kind=tool attempts=2.
+        d = _abort_agent(_has_content_after_think_block=lambda _s: False, _ephemeral_reasoning_off=True)
+        record_truncation_retry(d, kind="tool", attempt=2, max_attempts=4, cap=16384, observed=16384, base=16384, next_cap=32768)
+        think_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="<think>only</think>", tool_calls=None), finish_reason="length")],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=32768),
+        )
+        _run_abort(d, think_resp, tool_retries=2)
+
+    warn = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "Truncation outcome:" in r.getMessage()]
+    assert len(warn) == 4, warn
+    assert "outcome=aborted" in warn[0] and "reason=window_filled" in warn[0] and "attempts=0" in warn[0]
+    assert "outcome=aborted" in warn[1] and "kind=tool" in warn[1] and "attempts=1" in warn[1] and "reason=repetition" in warn[1]
+    assert "outcome=aborted" in warn[2] and "kind=tool" in warn[2] and "attempts=1" in warn[2] and "reason=context_overflow" in warn[2]
+    assert "outcome=aborted" in warn[3] and "kind=tool" in warn[3] and "attempts=2" in warn[3] and "reason=thinking_exhausted" in warn[3]
+
+
+@pytest.mark.parametrize("flag", [
+    "restart_with_rebuilt_messages",
+    "restart_with_compressed_messages",
+    "restart_with_redirected_messages",
+])
+def test_apply_retry_restarts_clears_pending_truncation_retry(flag, caplog):
+    """Fallback, compression, and redirect restarts clear pending truncation state so a later
+    unrelated response never emits a false outcome=recovered."""
+    import logging
+    from agent.turn_iteration_prep import apply_retry_restarts
+    from agent.turn_retry_state import TurnRetryState
+    from agent.turn_truncation import record_truncation_recovery, record_truncation_retry
+
+    agent = _agent(
+        None, None, provider="custom", _current_turn_message_uid=None,
+        iteration_budget=SimpleNamespace(refund=lambda: None),
+    )
+    record_truncation_retry(agent, kind="tool", attempt=1, max_attempts=4, cap=None, observed=8192, base=8192, next_cap=16384)
+    retry = TurnRetryState(**{flag: True})
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        caplog.clear()
+        apply_retry_restarts(
+            agent, _retry=retry, response=None, interrupted=False,
+            messages=[{"role": "user", "content": "hi"}], conversation_history=[], user_message="hi",
+            api_kwargs={}, current_turn_user_idx=0, final_response=None, retry_count=0, max_retries=3,
+            api_call_count=1, restart_count=0, length_continue_retries=0,
+            _preflight_compression_blocked=False, _turn_exit_reason=None,
+        )
+        assert agent._pending_truncation_retry is None
+        record_truncation_recovery(
+            agent, assistant_message=SimpleNamespace(content="ok", tool_calls=None),
+            response=None, api_kwargs={}, finish_reason="stop",
+        )
+    assert not any("outcome=recovered" in r.getMessage() for r in caplog.records)
