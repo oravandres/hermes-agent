@@ -467,6 +467,7 @@ def apply_retry_restarts(
         )
 
     if _retry.restart_with_redirected_messages:
+        agent._pending_truncation_retry = None
         restart_count += 1
         if restart_count > max_retries:
             # A redirect/interrupt keeps re-arming this flag: stop refunding the iteration
@@ -492,10 +493,12 @@ def apply_retry_restarts(
         return _verdict("continue")
 
     if interrupted:
+        agent._pending_truncation_retry = None
         _turn_exit_reason = interrupted_during_api_call_reason(agent)
         return _verdict("break")
 
     if _retry.restart_with_compressed_messages:
+        agent._pending_truncation_retry = None
         api_call_count -= 1
         agent.iteration_budget.refund()
         # Compression restarts count toward the retry limit so a compression that
@@ -525,6 +528,7 @@ def apply_retry_restarts(
         return _verdict("continue")
 
     if _retry.restart_with_rebuilt_messages:
+        agent._pending_truncation_retry = None
         restart_count += 1
         if restart_count > max_retries:
             # A stall/failure keeps re-escalating to the fallback chain: stop refunding the
@@ -555,19 +559,20 @@ def apply_retry_restarts(
         agent._ephemeral_max_output_tokens = _next_cap
         record_truncation_retry(
             agent,
-            kind=getattr(_retry, "length_continuation_kind", "partial") or "partial",
+            kind=_retry.length_continuation_kind,
             attempt=length_continue_retries,
             max_attempts=4,
             cap=_cap,
             observed=observed_output_tokens(agent, response),
             base=_base,
             next_cap=_next_cap,
-            reasoning_off=bool(getattr(agent, "_ephemeral_reasoning_off", False)),
+            reasoning_off=_retry.length_continuation_reasoning_off,
         )
         return _verdict("continue")
 
     # All retries may exhaust with `response` still None; break out cleanly.
     if response is None:
+        agent._pending_truncation_retry = None
         _turn_exit_reason = "all_retries_exhausted_no_response"
         agent._emit_diagnostic_status("❌ The model provider didn't answer after all retries. Send /retry, or switch models with /model.")
         agent._persist_session(messages, conversation_history)

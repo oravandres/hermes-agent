@@ -135,7 +135,8 @@ def test_observed_usage_absent_or_small_keeps_legacy_floor_and_steps_smoothly(si
 
 @pytest.mark.parametrize("site", SITES)
 def test_observed_output_respects_known_model_output_ceiling(site):
-    """Seeding from observed usage still respects known model output ceilings (#79715)."""
+    """Seeding from observed usage respects known model output ceilings (#79715),
+    including stale/inconsistent usage above the model limit."""
     below = site(
         _agent(None, None, api_mode="anthropic_messages", model="claude-sonnet-4-5"),
         response=_truncated_response(output_tokens=40000),
@@ -144,5 +145,51 @@ def test_observed_output_respects_known_model_output_ceiling(site):
         _agent(None, None, api_mode="anthropic_messages", model="claude-sonnet-4-5"),
         response=_truncated_response(output_tokens=64000),
     )
+    above_limit = site(
+        _agent(None, None, api_mode="anthropic_messages", model="claude-sonnet-4-5"),
+        response=_truncated_response(output_tokens=90000),
+    )
     assert below == [64000] * 4
     assert at_limit == [64000] * 4
+    assert above_limit == [64000] * 4
+
+
+def test_record_truncation_recovery_avoids_false_success_and_fails_open(caplog):
+    """Monitoring never logs recovered for unknown/empty/error stops, sanitizes URLs,
+    clears pending state, and never raises into serving on broken/absent fields."""
+    import logging
+    from agent.turn_truncation import record_truncation_recovery, record_truncation_retry
+
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        # Unknown classification (assistant_message=None) -> unresolved, not recovered; URL stripped.
+        a = _agent(None, None, model="https://example.invalid/v1/model", provider="custom")
+        record_truncation_retry(a, kind="tool", attempt=1, max_attempts=4, cap=None, observed=8192, base=8192, next_cap=16384)
+        record_truncation_recovery(a, assistant_message=None, response=None, api_kwargs={}, finish_reason="stop")
+        assert a._pending_truncation_retry is None
+
+        # Non-clean finish_reason ("error") even with text -> unresolved, not recovered.
+        b = _agent(None, None, model="fake-model", provider="custom")
+        record_truncation_retry(b, kind="partial", attempt=1, max_attempts=4, cap=None, observed=8192, base=8192, next_cap=16384)
+        record_truncation_recovery(
+            b, assistant_message=SimpleNamespace(content="partial", tool_calls=None),
+            response=None, api_kwargs={}, finish_reason="error",
+        )
+        assert b._pending_truncation_retry is None
+
+        # Fail-open when a helper/attribute raises: serving is unaffected.
+        c = _agent(
+            None, None, model="fake-model", provider="custom",
+            _has_content_after_think_block=lambda _s: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        record_truncation_retry(c, kind="partial", attempt=1, max_attempts=4, cap=None, observed=8192, base=8192, next_cap=16384)
+        record_truncation_recovery(
+            c, assistant_message=SimpleNamespace(content="ok", tool_calls=None),
+            response=None, api_kwargs={}, finish_reason="stop",
+        )
+        assert c._pending_truncation_retry is None
+
+    lines = [r.getMessage() for r in caplog.records if "Truncation outcome:" in r.getMessage()]
+    assert not any("outcome=recovered" in line for line in lines), lines
+    assert sum("outcome=unresolved" in line for line in lines) == 2, lines
+    assert all("https://" not in line for line in lines), lines
+    assert all(r.levelno == logging.INFO for r in caplog.records if "Truncation outcome:" in r.getMessage())

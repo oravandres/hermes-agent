@@ -15,7 +15,8 @@ from typing import Any, Dict, Optional
 from agent.provider_projection import splice_provider_projection
 from agent.trajectory import has_incomplete_scratchpad
 from agent.turn_truncation import (
-    CODEX_FALLBACK_ACTIVATED, continue_codex_incomplete, normalize_response_for_agent, partial_result,
+    CODEX_FALLBACK_ACTIVATED, continue_codex_incomplete, normalize_response_for_agent,
+    partial_result, record_truncation_recovery,
 )
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -121,6 +122,7 @@ def normalize_model_response(
     agent: Any, *, response: Any, messages: Any, api_messages: Any, conversation_history: Any,
     api_call_count: Any, api_duration: Any, api_start_time: Any, api_request_id: Any,
     effective_task_id: Any, turn_id: Any, active_system_prompt: Any = None,
+    api_kwargs: Any = None,
 ) -> ResponseIntakeVerdict:
     """Normalize ``response`` into ``assistant_message`` (str content, never dict/list) and run
     the post-response hooks and continuation guards, in the original order."""
@@ -194,4 +196,8 @@ def normalize_model_response(
     if hasattr(agent, "_codex_incomplete_retries"):
         agent._codex_incomplete_retries = 0
         agent._codex_reasoning_only_streak = 0
+    record_truncation_recovery(
+        agent, assistant_message=assistant_message, response=response,
+        api_kwargs=api_kwargs, finish_reason=finish_reason,
+    )
     return _verdict("fallthrough")
