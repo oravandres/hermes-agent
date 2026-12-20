@@ -356,10 +356,15 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
     )
     # The one-shot reasoning-off override must not leak into the next turn.
     agent._ephemeral_reasoning_off = False
+    pending = _pending_retry(agent)
+    scheduled_retries = (n - 1) + st.truncated_tool_call_retries
+    if pending is not None:
+        scheduled_retries = max(pending.attempt, scheduled_retries)
+    exhausted_kind = pending.kind if (filled is not None and n == 1 and pending is not None) else kind
     record_truncation_exhausted(
         agent,
-        kind=kind,
-        attempts=n,
+        kind=exhausted_kind,
+        attempts=scheduled_retries,
         cap=_requested_cap(agent, st.api_kwargs),
         observed=observed_output_tokens(agent, st.response),
         outcome="aborted" if filled is not None else "exhausted",
@@ -450,6 +455,30 @@ def _agent_turn_id(agent: Any) -> Optional[str]:
         return agent._current_turn_id
     except AttributeError:
         return None
+
+
+def _pending_retry(agent: Any) -> Optional[_PendingTruncationRetry]:
+    try:
+        pending = agent._pending_truncation_retry
+    except AttributeError:
+        return None
+    return pending if isinstance(pending, _PendingTruncationRetry) else None
+
+
+def _abort_accounting(st: _Trunc, default_kind: str) -> tuple[str, int]:
+    """Return ``(kind, scheduled_retries)`` for a terminal abort in ``recover_from_truncation``.
+
+    Preserves the prior retry's kind and scheduled retry count when a retry was in flight
+    (e.g. runaway stream, context overflow, or thinking exhaustion after a tool-call retry),
+    falling back to ``(default_kind, length_continue_retries + truncated_tool_call_retries)``.
+    """
+    pending = _pending_retry(st.agent)
+    total = st.length_continue_retries + st.truncated_tool_call_retries
+    if pending is not None:
+        return pending.kind, max(pending.attempt, total)
+    if st.truncated_tool_call_retries > 0 and st.length_continue_retries == 0:
+        return "tool", total
+    return default_kind, total
 
 
 def _requested_cap(agent: Any, api_kwargs: Any) -> Optional[int]:
@@ -570,11 +599,8 @@ def record_truncation_recovery(
     ``response``. Classifies ``recovered`` only for clean completion with usable text or tool calls;
     logs ``empty`` when no usable text/tool arrived and ``unresolved`` for non-clean/unknown stops.
     Fail-open so absent or unexpected fields never disrupt serving."""
-    try:
-        pending = agent._pending_truncation_retry
-    except AttributeError:
-        return
-    if not isinstance(pending, _PendingTruncationRetry):
+    pending = _pending_retry(agent)
+    if pending is None:
         return
     agent._pending_truncation_retry = None
     try:
@@ -734,8 +760,9 @@ def recover_from_truncation(
         # whatever the partial or its tool calls look like.
         line, user_response, error = _REPETITION_STREAM_CUT
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
+        _abort_kind, _abort_attempts = _abort_accounting(st, "partial")
         record_truncation_exhausted(
-            agent, kind="partial", attempts=st.length_continue_retries,
+            agent, kind=_abort_kind, attempts=_abort_attempts,
             cap=_requested_cap(agent, api_kwargs), observed=observed_output_tokens(agent, response),
             outcome="aborted", reason="repetition",
         )
@@ -764,8 +791,9 @@ def recover_from_truncation(
     # replaces a growth loop, not a compression attempt.
     if _overflow_terminal:
         agent._flush_status_buffer()
+        _abort_kind, _abort_attempts = _abort_accounting(st, _trunc_kind)
         record_truncation_exhausted(
-            agent, kind=_trunc_kind, attempts=st.length_continue_retries,
+            agent, kind=_abort_kind, attempts=_abort_attempts,
             cap=_req_cap, observed=_observed, outcome="aborted", reason="context_overflow",
         )
         agent._vprint(
@@ -793,8 +821,9 @@ def recover_from_truncation(
     if abort is not None:
         line, user_response, error = abort
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
+        _abort_kind, _abort_attempts = _abort_accounting(st, _trunc_kind)
         record_truncation_exhausted(
-            agent, kind=_trunc_kind, attempts=st.length_continue_retries,
+            agent, kind=_abort_kind, attempts=_abort_attempts,
             cap=_req_cap, observed=_observed, outcome="aborted",
             reason="thinking_exhausted" if abort is _THINKING_EXHAUSTED else "repetition",
         )
@@ -809,8 +838,9 @@ def recover_from_truncation(
                 return _continue_text(st, _retry, _trunc_msg)
             return _retry_truncated_tool_call(st, api_kwargs)
 
+    _abort_kind, _abort_attempts = _abort_accounting(st, _trunc_kind)
     record_truncation_exhausted(
-        agent, kind=_trunc_kind, attempts=0, cap=_req_cap, observed=_observed,
+        agent, kind=_abort_kind, attempts=_abort_attempts, cap=_req_cap, observed=_observed,
         outcome="aborted", reason="non_continuable",
     )
 

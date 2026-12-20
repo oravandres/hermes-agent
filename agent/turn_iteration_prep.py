@@ -568,7 +568,7 @@ def apply_retry_restarts(
             agent,
             kind=_retry.length_continuation_kind,
             attempt=length_continue_retries,
-            max_attempts=4,
+            max_attempts=3,
             cap=_cap,
             observed=observed_output_tokens(agent, response),
             base=_base,

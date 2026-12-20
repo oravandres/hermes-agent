@@ -142,7 +142,7 @@ def test_length_continuation_wire_cap_exceeds_server_default_usage(caplog):
     records = _outcome_records(caplog)
     assert [r.levelno for r in records] == [logging.INFO, logging.INFO]
     msgs = [r.getMessage() for r in records]
-    assert any("outcome=retry" in m and "kind=partial" in m and "next_cap=32768" in m for m in msgs)
+    assert any("outcome=retry" in m and "kind=partial" in m and "attempt=1/3" in m and "next_cap=32768" in m for m in msgs)
     assert any("outcome=recovered" in m and "kind=partial" in m and "cap=32768" in m and "reply_kind=text" in m for m in msgs)
     for forbidden in (secret, _TEST_BASE_URL, "local-length"):
         assert all(forbidden not in m for m in trunc + msgs)
@@ -182,7 +182,7 @@ def test_truncated_tool_call_8192_recovers_at_16384_without_second_escalation_or
     records = _outcome_records(caplog)
     assert [r.levelno for r in records] == [logging.INFO, logging.INFO]
     msgs = [r.getMessage() for r in records]
-    assert any("outcome=retry" in m and "kind=tool" in m and "observed=8192" in m and "next_cap=16384" in m for m in msgs)
+    assert any("outcome=retry" in m and "kind=tool" in m and "attempt=1/4" in m and "observed=8192" in m and "next_cap=16384" in m for m in msgs)
     assert any("outcome=recovered" in m and "kind=tool" in m and "cap=16384" in m and "reply_kind=tool" in m for m in msgs)
     for forbidden in (partial_secret, "complete-arg", "call_0", "call_1", _TEST_BASE_URL):
         assert all(forbidden not in m for m in _truncated_lines(caplog) + msgs)
@@ -210,6 +210,7 @@ def test_truncated_tool_call_escalates_16384_then_32768_and_exhausts_without_par
 
     records = _outcome_records(caplog)
     assert [r.levelno for r in records[:-1]] == [logging.INFO] * 4
+    assert all(f"attempt={i}/4" in records[i - 1].getMessage() for i in range(1, 5))
     assert records[-1].levelno == logging.WARNING
     assert "outcome=exhausted" in records[-1].getMessage() and "kind=tool" in records[-1].getMessage()
     assert "attempts=4" in records[-1].getMessage() and "cap=131072" in records[-1].getMessage()
@@ -245,7 +246,7 @@ def test_empty_thinking_length_sets_reasoning_off_and_boosts_from_8192(caplog):
 
 def test_retry_empty_or_error_stop_never_logs_false_recovered(caplog):
     """A truncation retry that ends with empty content logs outcome=empty (not recovered);
-    a non-clean finish_reason='error' logs outcome=unresolved (not recovered)."""
+    a non-clean finish_reason logs outcome=unresolved (not recovered)."""
     def respond_empty_then_answer(idx: int, _req: dict[str, Any]) -> bytes:
         if idx == 0:
             return _sse_chunks(delta={"content": "part"}, finish_reason="length", usage=_usage(8192))
@@ -313,9 +314,10 @@ def test_explicit_cap_missing_usage_text_exhaustion_and_ordinary_path(caplog):
     assert [r.get("max_tokens") for r in req3] == [None, 16384, 32768, 65536]
     recs3 = _outcome_records(caplog)
     assert [r.levelno for r in recs3[:-1]] == [logging.INFO] * 3
+    assert all(f"attempt={i}/3" in recs3[i - 1].getMessage() for i in range(1, 4))
     assert recs3[-1].levelno == logging.WARNING
     assert "outcome=exhausted" in recs3[-1].getMessage() and "kind=partial" in recs3[-1].getMessage()
-    assert "has_partial=true" in recs3[-1].getMessage()
+    assert "attempts=3" in recs3[-1].getMessage() and "has_partial=true" in recs3[-1].getMessage()
 
     # 4. Ordinary finish_reason=stop omits max_tokens and emits no truncation logs.
     caplog.clear()
