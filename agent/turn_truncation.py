@@ -346,6 +346,7 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
         agent._session_messages = messages
         _retry.restart_with_length_continuation = True
         _retry.length_continuation_kind = kind
+        _retry.length_continuation_reasoning_off = not _interim_content and not st.is_stub
         return st.done("break")
 
     # Unanswered continue nudges made every later turn re-truncate: drop the trail.
@@ -400,42 +401,85 @@ def _model_output_limit(agent: Any) -> Optional[int]:
     return None
 
 
+_RECOVERED_FINISH_REASONS = frozenset({"stop", "tool_calls", "end_turn", "tool_use"})
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,96}$")
+
+
 @dataclass(frozen=True)
 class _PendingTruncationRetry:
-    """In-flight truncation retry episode tracked for local structured outcome logging."""
+    """Minimal in-flight truncation retry state for local structured outcome logging."""
 
     kind: str  # "tool" | "partial" | "empty"
     attempt: int
-    cap: Optional[int]
-    observed: Optional[int]
-    next_cap: int
-    reasoning_off: bool = False
     turn_id: Optional[str] = None
 
 
-def _agent_str(agent: Any, attr: str, default: str = "") -> str:
-    raw = getattr(agent, attr, None)
-    return raw if isinstance(raw, str) else default
+def _safe_log_token(raw: Any, default: str = "unknown", max_len: int = 96) -> str:
+    """Bounded, single-token log label; rejects URLs, whitespace, and unbounded values."""
+    if not isinstance(raw, str):
+        return default
+    text = raw.strip()
+    if not text or "://" in text or len(text) > max_len or not _SAFE_TOKEN_RE.match(text):
+        return default
+    return text
+
+
+def _agent_log_fields(agent: Any) -> tuple[str, str, str, Any]:
+    """(log_prefix, model, provider, configured_cap) for local truncation logs."""
+    try:
+        prefix = agent.log_prefix if isinstance(agent.log_prefix, str) else ""
+    except AttributeError:
+        prefix = ""
+    try:
+        model = _safe_log_token(agent.model, default="unknown")
+    except AttributeError:
+        model = "unknown"
+    try:
+        provider = _safe_log_token(agent.provider, default="unknown")
+    except AttributeError:
+        provider = "unknown"
+    try:
+        configured = agent.max_tokens
+    except AttributeError:
+        configured = None
+    return prefix, model, provider, configured
+
+
+def _agent_turn_id(agent: Any) -> Optional[str]:
+    try:
+        return agent._current_turn_id
+    except AttributeError:
+        return None
 
 
 def _requested_cap(agent: Any, api_kwargs: Any) -> Optional[int]:
-    fn = getattr(agent, "_requested_output_cap_from_api_kwargs", None)
-    return fn(api_kwargs) if callable(fn) else None
+    try:
+        return agent._requested_output_cap_from_api_kwargs(api_kwargs)
+    except AttributeError:
+        return None
 
 
 def _truncation_kind(agent: Any, msg: Any) -> str:
     """Classify a truncated normalized message as ``tool``, ``partial``, or ``empty`` without content."""
     if msg is None:
         return "empty"
-    if getattr(msg, "tool_calls", None):
+    try:
+        has_tools = bool(msg.tool_calls)
+    except AttributeError:
+        has_tools = False
+    if has_tools:
         return "tool"
-    content = getattr(msg, "content", None)
+    try:
+        content = msg.content
+    except AttributeError:
+        content = None
     if not isinstance(content, str) or not content.strip():
         return "empty"
-    has_visible = getattr(agent, "_has_content_after_think_block", None)
-    if callable(has_visible) and not has_visible(content):
-        return "empty"
-    return "partial"
+    try:
+        has_visible = agent._has_content_after_think_block
+    except AttributeError:
+        return "partial"
+    return "partial" if has_visible(content) else "empty"
 
 
 def observed_output_tokens(agent: Any, response: Any) -> Optional[int]:
@@ -445,14 +489,23 @@ def observed_output_tokens(agent: Any, response: Any) -> Optional[int]:
     Anthropic Messages) by ``normalize_usage``. With no configured cap the provider applied its own
     default, so this number IS the ceiling that truncated the response — seed the ladder from it.
     """
-    usage = getattr(response, "usage", None)
+    if response is None:
+        return None
+    try:
+        usage = response.usage
+    except AttributeError:
+        return None
     if not usage:
         return None
-    tokens = normalize_usage(
-        usage,
-        provider=_agent_str(agent, "provider") or None,
-        api_mode=_agent_str(agent, "api_mode") or None,
-    ).output_tokens
+    try:
+        provider = agent.provider if isinstance(agent.provider, str) else None
+    except AttributeError:
+        provider = None
+    try:
+        api_mode = agent.api_mode if isinstance(agent.api_mode, str) else None
+    except AttributeError:
+        api_mode = None
+    tokens = normalize_usage(usage, provider=provider, api_mode=api_mode).output_tokens
     return int(tokens) if tokens and tokens > 0 else None
 
 
@@ -477,18 +530,17 @@ def record_truncation_retry(
     agent: Any, *, kind: str, attempt: int, max_attempts: int, cap: Optional[int],
     observed: Optional[int], base: Optional[int], next_cap: int, reasoning_off: bool = False,
 ) -> None:
-    """Record and log a scheduled truncation retry (local structured log only; no content)."""
+    """Record and log a non-terminal truncation retry at INFO (local structured log only; no
+    content, URLs, or IDs; terminal exhaustion/abort logs at WARNING)."""
     agent._pending_truncation_retry = _PendingTruncationRetry(
-        kind=kind, attempt=attempt, cap=cap, observed=observed, next_cap=next_cap,
-        reasoning_off=reasoning_off, turn_id=getattr(agent, "_current_turn_id", None),
+        kind=kind, attempt=attempt, turn_id=_agent_turn_id(agent),
     )
+    prefix, model, provider, configured = _agent_log_fields(agent)
     logger.info(
         "%sTruncation outcome: outcome=retry kind=%s attempt=%d/%d cap=%s observed=%s "
         "base=%s next_cap=%d configured_cap=%s reasoning_off=%s model=%s provider=%s",
-        _agent_str(agent, "log_prefix"), kind, attempt, max_attempts, cap, observed,
-        base, next_cap, getattr(agent, "max_tokens", None),
-        "true" if reasoning_off else "false",
-        _agent_str(agent, "model") or None, _agent_str(agent, "provider") or "unknown",
+        prefix, kind, attempt, max_attempts, cap, observed, base, next_cap, configured,
+        "true" if reasoning_off else "false", model, provider,
     )
 
 
@@ -496,43 +548,62 @@ def record_truncation_exhausted(
     agent: Any, *, kind: str, attempts: int, cap: Optional[int], observed: Optional[int],
     outcome: str = "exhausted", reason: Optional[str] = None, has_partial: Optional[bool] = None,
 ) -> None:
-    """Clear any pending retry and log an exhausted or aborted truncation at WARNING."""
+    """Clear pending retry state and log terminal exhaustion/abort at WARNING so warning-threshold
+    sinks capture failed turns while non-terminal retries stay at INFO."""
     agent._pending_truncation_retry = None
     partial_field = "" if has_partial is None else f" has_partial={'true' if has_partial else 'false'}"
     reason_field = "" if not reason else f" reason={reason}"
+    prefix, model, provider, configured = _agent_log_fields(agent)
     logger.warning(
         "%sTruncation outcome: outcome=%s kind=%s attempts=%d cap=%s observed=%s "
         "configured_cap=%s%s%s model=%s provider=%s",
-        _agent_str(agent, "log_prefix"), outcome, kind, attempts, cap, observed,
-        getattr(agent, "max_tokens", None), reason_field, partial_field,
-        _agent_str(agent, "model") or None, _agent_str(agent, "provider") or "unknown",
+        prefix, outcome, kind, attempts, cap, observed, configured,
+        reason_field, partial_field, model, provider,
     )
 
 
 def record_truncation_recovery(
-    agent: Any, *, response: Any, api_kwargs: Any, finish_reason: str,
+    agent: Any, *, assistant_message: Any = None, response: Any = None,
+    api_kwargs: Any = None, finish_reason: Any = None,
 ) -> None:
-    """If this non-truncated response resolved an active truncation retry, log recovery once."""
-    pending = getattr(agent, "_pending_truncation_retry", None)
+    """Log the non-terminal resolution of a pending truncation retry at INFO without re-normalizing
+    ``response``. Classifies ``recovered`` only for clean completion with usable text or tool calls;
+    logs ``empty`` when no usable text/tool arrived and ``unresolved`` for non-clean/unknown stops.
+    Fail-open so absent or unexpected fields never disrupt serving."""
+    try:
+        pending = agent._pending_truncation_retry
+    except AttributeError:
+        return
     if not isinstance(pending, _PendingTruncationRetry):
         return
     agent._pending_truncation_retry = None
-    turn_id = getattr(agent, "_current_turn_id", None)
-    if pending.turn_id is not None and turn_id is not None and pending.turn_id != turn_id:
-        return
-    cap = _requested_cap(agent, api_kwargs)
-    observed = observed_output_tokens(agent, response)
-    reply_kind = "unknown"
-    if callable(getattr(agent, "_get_transport", None)):
-        raw_kind = _truncation_kind(agent, normalize_response_for_agent(agent, response))
-        reply_kind = "text" if raw_kind == "partial" else raw_kind
-    logger.info(
-        "%sTruncation outcome: outcome=recovered kind=%s attempts=%d cap=%s observed=%s "
-        "configured_cap=%s finish_reason=%s reply_kind=%s model=%s provider=%s",
-        _agent_str(agent, "log_prefix"), pending.kind, pending.attempt, cap, observed,
-        getattr(agent, "max_tokens", None), finish_reason, reply_kind,
-        _agent_str(agent, "model") or None, _agent_str(agent, "provider") or "unknown",
-    )
+    try:
+        turn_id = _agent_turn_id(agent)
+        if pending.turn_id is not None and turn_id is not None and pending.turn_id != turn_id:
+            return
+        cap = _requested_cap(agent, api_kwargs)
+        observed = observed_output_tokens(agent, response)
+        fr = _safe_log_token(finish_reason, default="unknown", max_len=32).lower()
+        if assistant_message is None:
+            reply_kind = "unknown"
+        else:
+            raw_kind = _truncation_kind(agent, assistant_message)
+            reply_kind = "text" if raw_kind == "partial" else raw_kind
+        if fr not in _RECOVERED_FINISH_REASONS or reply_kind == "unknown":
+            outcome = "unresolved"
+        elif reply_kind == "empty":
+            outcome = "empty"
+        else:
+            outcome = "recovered"
+        prefix, model, provider, configured = _agent_log_fields(agent)
+        logger.info(
+            "%sTruncation outcome: outcome=%s kind=%s attempts=%d cap=%s observed=%s "
+            "configured_cap=%s finish_reason=%s reply_kind=%s model=%s provider=%s",
+            prefix, outcome, pending.kind, pending.attempt, cap, observed,
+            configured, fr, reply_kind, model, provider,
+        )
+    except Exception:
+        logger.debug("Truncation recovery monitoring skipped", exc_info=True)
 
 
 def boosted_output_cap(agent: Any, requested_cap: Optional[int], n: int, base: Optional[int] = None) -> int:
@@ -549,7 +620,7 @@ def boosted_output_cap(agent: Any, requested_cap: Optional[int], n: int, base: O
     anchor = requested_cap or base
     limit = _model_output_limit(agent)
     if limit and anchor >= limit:
-        return anchor  # already at the model ceiling: doubling cannot help
+        return limit  # already at or above the model ceiling: never send > limit
     # Without a configured cap, a non-None requested_cap already reflects prior escalations:
     # double it once per retry instead of multiplying by 2**n (which jumped 8192 -> 32768 on n=2).
     step = requested_cap * 2 if (requested_cap and not agent.max_tokens and base == requested_cap) else base * (2 ** n)
@@ -619,20 +690,19 @@ def _log_truncated_call(st: _Trunc, api_kwargs: Any, trunc_msg: Any) -> tuple[st
     """Log the truncated API call preserving its legacy prefix and appending structured fields."""
     agent = st.agent
     usage = normalize_usage(
-        getattr(st.response, "usage", None),
-        provider=_agent_str(agent, "provider") or None,
-        api_mode=_agent_str(agent, "api_mode") or None,
+        getattr(st.response, "usage", None), provider=agent.provider, api_mode=agent.api_mode,
     )
     req_cap = _requested_cap(agent, api_kwargs)
     observed = int(usage.output_tokens) if usage.output_tokens and usage.output_tokens > 0 else None
     kind = _truncation_kind(agent, trunc_msg)
+    prefix, model, provider, configured = _agent_log_fields(agent)
+    fr = _safe_log_token(st.finish_reason, default="unknown", max_len=32)
     logger.info(
         "%sAPI call #%s truncated: finish_reason=%s out=%s cap=%s model=%s "
         "provider=%s kind=%s observed=%s configured_cap=%s reasoning=%s%s",
-        _agent_str(agent, "log_prefix"), st.api_call_count, st.finish_reason,
-        usage.output_tokens, req_cap, agent.model,
-        _agent_str(agent, "provider") or "unknown", kind, observed,
-        getattr(agent, "max_tokens", None), usage.reasoning_tokens,
+        prefix, st.api_call_count, fr,
+        usage.output_tokens, req_cap, model,
+        provider, kind, observed, configured, usage.reasoning_tokens,
         " stub=true" if st.is_stub else "",
     )
     return kind, req_cap, observed
@@ -868,7 +938,6 @@ def continue_codex_incomplete(
                 agent._budget_grace_call = True
             agent._codex_incomplete_retries = 0
             agent._codex_reasoning_only_streak = 0
-            agent._pending_truncation_retry = None
             if not agent.quiet_mode:
                 agent._vprint(
                     f"{agent.log_prefix}↻ Codex reasoning-only stall after {streak} attempts — "
@@ -896,13 +965,12 @@ def continue_codex_incomplete(
                     append_message(messages, {"role": "user", "content": _CODEX_INCOMPLETE_NUDGE})
         if not interim_has_content and _codex_finish_reason(response) == "incomplete":
             agent._ephemeral_reasoning_off = True
-            base = continuation_base(agent, None, response)
-            next_cap = boosted_output_cap(agent, None, n, base=base)
-            agent._ephemeral_max_output_tokens = next_cap
-            record_truncation_retry(
-                agent, kind="empty", attempt=n, max_attempts=3, cap=None,
-                observed=observed_output_tokens(agent, response), base=base,
-                next_cap=next_cap, reasoning_off=True,
+            # No configured cap means the provider's own ceiling was hit: the observed
+            # output_tokens IS that ceiling, so seed the escalation from it (else 4096).
+            usage = getattr(response, "usage", None)
+            observed = getattr(usage, "output_tokens", None) if not isinstance(usage, dict) else usage.get("output_tokens")
+            agent._ephemeral_max_output_tokens = boosted_output_cap(
+                agent, None, n, base=agent.max_tokens or int(observed or 0) or 4096
             )
         if not agent.quiet_mode:
             agent._vprint(f"{agent.log_prefix}↻ Codex response incomplete; continuing turn ({n}/3)", diagnostic=True)
@@ -924,11 +992,6 @@ def continue_codex_incomplete(
 
     agent._codex_incomplete_retries = 0
     agent._codex_reasoning_only_streak = 0
-    if isinstance(getattr(agent, "_pending_truncation_retry", None), _PendingTruncationRetry):
-        record_truncation_exhausted(
-            agent, kind="empty", attempts=n, cap=None,
-            observed=observed_output_tokens(agent, response),
-        )
     agent._persist_session(messages, conversation_history)
     return partial_result(
         messages, api_call_count, "Codex response remained incomplete after 3 continuation attempts"
@@ -959,6 +1022,7 @@ def handle_content_policy_refusal(
     else surface the refusal (explanation may live only in the reasoning channel)."""
     from agent.conversation_loop import _arm_fallback_restart, _content_policy_blocked_result
 
+    agent._pending_truncation_retry = None
     # The refused request is a failed request on this route, counted before any fallback moves on.
     failed_on_route = count_failed_route_attempt(agent, route_attempts)
 
